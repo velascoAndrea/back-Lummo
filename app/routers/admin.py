@@ -129,6 +129,10 @@ def editar_pregunta(
         if existing:
             raise HTTPException(status_code=409, detail=f"El código '{body.codigo}' ya está en uso")
         p.codigo = body.codigo.strip().upper()
+    if body.subtema_id is not None and body.subtema_id != p.subtema_id:
+        if not db.query(Subtema).filter(Subtema.id == body.subtema_id).first():
+            raise HTTPException(status_code=404, detail="Subtema no encontrado")
+        p.subtema_id = body.subtema_id
     if body.enunciado is not None:
         p.enunciado = body.enunciado
     if body.imagen_url is not None:

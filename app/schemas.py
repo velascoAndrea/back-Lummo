@@ -199,6 +199,7 @@ class RespuestaAdminUpdate(BaseModel):
 
 
 class PreguntaAdminUpdate(BaseModel):
+    subtema_id: Optional[int] = None
     codigo: Optional[str] = None
     enunciado: Optional[str] = None
     imagen_url: Optional[str] = None
