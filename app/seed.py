@@ -292,6 +292,8 @@ def run_seed(db):
     db.add(admin_user)
 
     db.commit()
+    from .core.paa_default import configurar_paa
+    configurar_paa(db)
     print("✅ Seed completado: 90 preguntas, 3 diagnósticos PAA, 3 planes, 1 admin cargados.")
 
 

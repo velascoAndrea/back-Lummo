@@ -1,6 +1,6 @@
-from typing import Optional, List
+from typing import Optional, List, Literal
 from datetime import datetime, date
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
@@ -104,6 +104,18 @@ class PreguntasResponse(BaseModel):
     tiempo_limite_minutos: Optional[int] = None
     tiempo_restante_segundos: Optional[int] = None
     instrucciones: Optional[str] = None
+    # Solo en diagnósticos divididos en secciones
+    secciones: List[dict] = []
+    areas: List[dict] = []
+    seccion_actual: Optional[int] = None
+    completado: bool = False
+
+
+class SeccionFinalizadaResponse(BaseModel):
+    seccion: dict
+    area: Optional[dict] = None      # puntaje del área, si con esta sección quedó completa
+    secciones: List[dict]
+    areas: List[dict]
 
 
 class ResponderRequest(BaseModel):
@@ -129,6 +141,7 @@ class DetalleSubtemaOut(BaseModel):
     nivel: str
     correctas: int
     total: int
+    seccion: Optional[str] = None
 
 
 class PlanOut(BaseModel):
@@ -162,6 +175,8 @@ class ResumenPreguntaOut(BaseModel):
     es_correcta: bool
     opcion_correcta: str
     explicacion: str
+    seccion: Optional[str] = None
+    respondida: bool = True
 
 
 class ReporteResponse(BaseModel):
@@ -171,6 +186,11 @@ class ReporteResponse(BaseModel):
     resumen_preguntas: List[ResumenPreguntaOut]
     plan_recomendado: PlanOut
     usuario: dict
+    diagnostico: Optional[str] = None
+    secciones: List[dict] = []
+    puntaje: Optional[dict] = None       # puntaje global y cálculo por área
+    resumen: Optional[dict] = None
+    resumen_ia_pendiente: bool = False
 
 
 # ── Admin ─────────────────────────────────────────────────────────────────────
@@ -214,7 +234,45 @@ class DiagnosticoAdminIn(BaseModel):
     version: str = "1.0"
     tiempo_limite_minutos: Optional[int] = None
     instrucciones: Optional[str] = None
-    pregunta_ids: List[int]
+    pregunta_ids: List[int] = []
+    formato: Optional[Literal["paa_completo", "paa_lectura", "paa_redaccion", "paa_matematica"]] = None
+
+
+class SeccionTemaIn(BaseModel):
+    subtema_id: int
+    opcion_multiple: int = Field(0, ge=0, le=200)
+    escritas: int = Field(0, ge=0, le=200)
+
+
+class SeccionIn(BaseModel):
+    nombre: str = Field(min_length=1, max_length=80)
+    area: str = Field(min_length=1, max_length=80)
+    escala_id: Optional[int] = None
+    tiempo_minutos: Optional[int] = Field(None, ge=1, le=600)
+    mostrar_formulario: bool = False
+    cierre_automatico: bool = False
+    instrucciones: Optional[str] = None
+    temas: List[SeccionTemaIn]
+
+
+class EstructuraIn(BaseModel):
+    umbral_bajo: int = Field(40, ge=1, le=98)
+    umbral_medio: int = Field(65, ge=2, le=99)
+    secciones: List[SeccionIn]
+
+
+class FormatoIn(BaseModel):
+    formato: Literal["paa_completo", "paa_lectura", "paa_redaccion", "paa_matematica"]
+    completar_banco: bool = True
+
+
+class EscalaIn(BaseModel):
+    nombre: str = Field(min_length=1, max_length=120)
+    minimo: int
+    maximo: int
+    valores: List[int] = Field(min_length=2, max_length=401)
+    fuente: Optional[str] = Field(None, max_length=500)
+    nota: Optional[str] = None
 
 
 class DiagnosticoAdminUpdate(BaseModel):

@@ -62,6 +62,7 @@ jobs:
           NEW_DATABASE_URL: ${{ secrets.PROD_DATABASE_URL }}
           NEW_SECRET_KEY: ${{ secrets.PROD_SECRET_KEY }}
           NEW_IMAGES_BUCKET: ${{ secrets.IMAGES_BUCKET }}
+          NEW_IA_API_KEY: ${{ secrets.IA_API_KEY }}
           NEW_ALLOWED_ORIGINS: https://app.soylummo.com,https://main.d1999tyl6ud7e5.amplifyapp.com
         run: |
           umask 077
@@ -71,7 +72,7 @@ jobs:
           import json, os
           actual = json.load(open("lambda-env-actual.json")) or {}
           v = actual.get("Variables") or {}
-          for k in ("DATABASE_URL", "SECRET_KEY", "IMAGES_BUCKET", "ALLOWED_ORIGINS"):
+          for k in ("DATABASE_URL", "SECRET_KEY", "IMAGES_BUCKET", "ALLOWED_ORIGINS", "IA_API_KEY"):
               nuevo = (os.environ.get("NEW_" + k) or "").strip()
               if nuevo:
                   v[k] = nuevo

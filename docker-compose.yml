@@ -30,6 +30,10 @@ services:
       ACCESS_TOKEN_EXPIRE_MINUTES: 60
       IMAGES_BUCKET: lummo-images-680458885751
       AWS_REGION: us-east-1
+      # Resumen con IA (opcional): sin clave se usa el resumen por reglas
+      IA_API_KEY: ${IA_API_KEY:-}
+      IA_MODEL: ${IA_MODEL:-}
+      IA_BASE_URL: ${IA_BASE_URL:-}
     depends_on:
       db:
         condition: service_healthy

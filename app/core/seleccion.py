@@ -26,6 +26,9 @@ def _agrupar(diag_preguntas: list) -> dict:
 
 def total_efectivo(db: Session, diagnostico_id: int) -> int:
     """Cuántas preguntas verá el estudiante en cada intento."""
+    from .secciones import estructura_de, resumen_estructura
+    if estructura_de(db, diagnostico_id):
+        return sum(s["total"] for s in resumen_estructura(db, diagnostico_id))
     diag_preguntas = db.query(DiagPregunta).filter(DiagPregunta.diagnostico_id == diagnostico_id).all()
     cantidades = cantidades_por_tema(db, diagnostico_id)
     return sum(

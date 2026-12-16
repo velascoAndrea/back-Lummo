@@ -19,6 +19,7 @@ from ..models import (
 )
 from ..core.security import get_current_admin
 from ..core.seleccion import total_efectivo
+from .admin import punteo_out
 
 router = APIRouter(prefix="/admin/analytics", tags=["analytics"])
 
@@ -384,6 +385,7 @@ def estudiante_detalle(
             "respondidas": len(rs), "correctas": sum(1 for x in rs if x["es_correcta"]),
             "total": totales[r.diagnostico_id],
             "respuestas": rs,
+            "punteo": punteo_out(db, r),
         })
 
     return {
