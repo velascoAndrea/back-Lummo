@@ -43,3 +43,4 @@ Thumbs.db
 postgres_data/
 .neon
 node_modules/
+respaldos/lambda.zip
