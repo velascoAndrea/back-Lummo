@@ -1,9 +1,10 @@
 """Intentos divididos en secciones: preparación, estado y cierre."""
 import random
 from datetime import datetime
-from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.orm import Session, selectinload
 from ..models import (
-    DiagEstructura, DiagSeccion, DiagPregunta, Pregunta, EscalaPuntaje,
+    DiagEstructura, DiagSeccion, DiagSeccionTema, DiagPregunta, Pregunta, EscalaPuntaje,
     ResultadoDiag, ResultadoSeccion, RespuestaDiag,
 )
 from .puntaje import nivel, porcentaje, calcular_area
@@ -37,18 +38,39 @@ def banco_por_tema(db: Session, diagnostico_id: int) -> dict:
 
 def resumen_estructura(db: Session, diagnostico_id: int) -> list:
     """Secciones con lo que piden y lo que el banco puede dar hoy."""
-    banco = banco_por_tema(db, diagnostico_id)
-    out = []
-    for s in secciones_de(db, diagnostico_id):
+    return resumen_estructuras(db, [diagnostico_id])[diagnostico_id]
+
+
+def resumen_estructuras(db: Session, ids: list) -> dict:
+    """{diagnostico_id: secciones} para varios diagnósticos con 3 consultas en total."""
+    out = {i: [] for i in ids}
+    secciones = (
+        db.query(DiagSeccion).filter(DiagSeccion.diagnostico_id.in_(ids))
+        .options(selectinload(DiagSeccion.temas).joinedload(DiagSeccionTema.subtema))
+        .order_by(DiagSeccion.orden, DiagSeccion.id).all()
+    ) if ids else []
+    if not secciones:
+        return out
+    banco = {   # (diagnostico_id, subtema_id, es_escrita): preguntas activas asignadas
+        (did, sid, escrita): n for did, sid, escrita, n in
+        db.query(DiagPregunta.diagnostico_id, Pregunta.subtema_id,
+                 func.coalesce(Pregunta.tipo_pregunta_id == ESCRITA, False),
+                 func.count(Pregunta.id.distinct()))
+        .join(Pregunta, DiagPregunta.pregunta_id == Pregunta.id)
+        .filter(DiagPregunta.diagnostico_id.in_(ids), Pregunta.activo == True)
+        .group_by(DiagPregunta.diagnostico_id, Pregunta.subtema_id,
+                  func.coalesce(Pregunta.tipo_pregunta_id == ESCRITA, False))
+    }
+    for s in secciones:
         temas = []
         for t in s.temas:
             temas.append({
                 "subtema_id": t.subtema_id, "subtema": t.subtema.nombre,
                 "opcion_multiple": t.opcion_multiple, "escritas": t.escritas,
-                "banco_opcion_multiple": len(banco.get((t.subtema_id, False), [])),
-                "banco_escritas": len(banco.get((t.subtema_id, True), [])),
+                "banco_opcion_multiple": banco.get((s.diagnostico_id, t.subtema_id, False), 0),
+                "banco_escritas": banco.get((s.diagnostico_id, t.subtema_id, True), 0),
             })
-        out.append({
+        out[s.diagnostico_id].append({
             "id": s.id, "orden": s.orden, "nombre": s.nombre, "area": s.area,
             "escala_id": s.escala_id, "tiempo_minutos": s.tiempo_minutos,
             "mostrar_formulario": s.mostrar_formulario, "cierre_automatico": s.cierre_automatico,

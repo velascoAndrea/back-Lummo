@@ -7,8 +7,9 @@ preguntas y mismo orden), así el estudiante puede salir y volver.
 """
 import random
 from collections import defaultdict
-from sqlalchemy.orm import Session
-from ..models import DiagPregunta, DiagTema
+from sqlalchemy import func
+from sqlalchemy.orm import Session, contains_eager
+from ..models import DiagPregunta, DiagTema, DiagEstructura, Pregunta
 
 
 def cantidades_por_tema(db: Session, diagnostico_id: int) -> dict:
@@ -26,21 +27,33 @@ def _agrupar(diag_preguntas: list) -> dict:
 
 def total_efectivo(db: Session, diagnostico_id: int) -> int:
     """Cuántas preguntas verá el estudiante en cada intento."""
-    from .secciones import estructura_de, resumen_estructura
-    if estructura_de(db, diagnostico_id):
-        return sum(s["total"] for s in resumen_estructura(db, diagnostico_id))
-    diag_preguntas = db.query(DiagPregunta).filter(DiagPregunta.diagnostico_id == diagnostico_id).all()
-    cantidades = cantidades_por_tema(db, diagnostico_id)
-    return sum(
-        min(len(dps), cantidades.get(sid, len(dps)))
-        for sid, dps in _agrupar(diag_preguntas).items()
-    )
+    return totales_efectivos(db, [diagnostico_id])[0][diagnostico_id]
+
+
+def totales_efectivos(db: Session, ids: list) -> tuple:
+    """({id: preguntas por intento}, {id: secciones}) para varios diagnósticos,
+    con un número fijo de consultas sin importar cuántos sean."""
+    from .secciones import resumen_estructuras
+    con = {i for (i,) in db.query(DiagEstructura.diagnostico_id).filter(DiagEstructura.diagnostico_id.in_(ids))}
+    secciones = resumen_estructuras(db, [i for i in ids if i in con])
+    totales = {i: sum(s["total"] for s in secciones.get(i, [])) for i in ids}
+    simples = [i for i in ids if i not in con]
+    if simples:
+        limites = {(t.diagnostico_id, t.subtema_id): t.cantidad
+                   for t in db.query(DiagTema).filter(DiagTema.diagnostico_id.in_(simples)) if t.cantidad is not None}
+        filas = (db.query(DiagPregunta.diagnostico_id, Pregunta.subtema_id, func.count(DiagPregunta.id))
+                 .join(Pregunta, DiagPregunta.pregunta_id == Pregunta.id)
+                 .filter(DiagPregunta.diagnostico_id.in_(simples))
+                 .group_by(DiagPregunta.diagnostico_id, Pregunta.subtema_id))
+        for did, sid, n in filas:
+            totales[did] += min(n, limites.get((did, sid), n))
+    return totales, secciones
 
 
 def preguntas_de_sesion(db: Session, diagnostico_id: int, resultado_id: int) -> list:
     """DiagPreguntas del intento: muestra aleatoria por tema + orden barajado."""
     diag_preguntas = (
-        db.query(DiagPregunta)
+        db.query(DiagPregunta).join(DiagPregunta.pregunta).options(contains_eager(DiagPregunta.pregunta))
         .filter(DiagPregunta.diagnostico_id == diagnostico_id)
         .order_by(DiagPregunta.orden, DiagPregunta.id)
         .all()

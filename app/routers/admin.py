@@ -21,7 +21,7 @@ from ..schemas import (
     ConfiguracionUpdate, EstructuraIn, FormatoIn, EscalaIn,
 )
 from ..core.security import get_current_admin
-from ..core.seleccion import total_efectivo
+from ..core.seleccion import totales_efectivos
 from ..core import secciones as sec
 from ..core.paa_default import aplicar_formato, borrar_estructura
 
@@ -229,7 +229,12 @@ def editar_tipo_diagnostico(
 @router.get("/diagnosticos")
 def list_diagnosticos(_admin=Depends(get_current_admin), db: Session = Depends(get_db)):
     diagnosticos = db.query(Diagnostico).order_by(Diagnostico.id).all()
-    secciones = {d.id: sec.resumen_estructura(db, d.id) for d in diagnosticos}
+    ids = [d.id for d in diagnosticos]
+    totales, secciones = totales_efectivos(db, ids)
+    asignadas = dict(db.query(DiagPregunta.diagnostico_id, func.count(DiagPregunta.id))
+                     .group_by(DiagPregunta.diagnostico_id).all())
+    completados = dict(db.query(ResultadoDiag.diagnostico_id, func.count(ResultadoDiag.id))
+                       .filter(ResultadoDiag.estado == "completado").group_by(ResultadoDiag.diagnostico_id).all())
     return [
         {
             "id": d.id,
@@ -239,18 +244,15 @@ def list_diagnosticos(_admin=Depends(get_current_admin), db: Session = Depends(g
             "activo": d.activo,
             "tiempo_limite_minutos": d.tiempo_limite_minutos,
             "instrucciones": d.instrucciones,
-            "total_preguntas": total_efectivo(db, d.id),
-            "total_asignadas": len(d.preguntas),
+            "total_preguntas": totales[d.id],
+            "total_asignadas": asignadas.get(d.id, 0),
             "tipo_diagnostico_id": d.tipo_diagnostico_id,
             "secciones": [
                 {"nombre": x["nombre"], "total": x["total"], "total_esperado": x["total_esperado"],
                  "tiempo_minutos": x["tiempo_minutos"]}
-                for x in secciones[d.id]
+                for x in secciones.get(d.id, [])
             ],
-            "veces_completado": db.query(ResultadoDiag).filter(
-                ResultadoDiag.diagnostico_id == d.id,
-                ResultadoDiag.estado == "completado",
-            ).count(),
+            "veces_completado": completados.get(d.id, 0),
         }
         for d in diagnosticos
     ]

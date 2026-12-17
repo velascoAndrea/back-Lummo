@@ -225,3 +225,17 @@ def test_configurar_es_idempotente(db):
                      db.query(m.EscalaPuntaje).count(), db.query(m.Subtema).count())
     viejo = db.query(m.Diagnostico).filter(m.Diagnostico.nombre.like("%Lectura y Redacción%")).one()
     assert not viejo.activo
+
+
+def test_catalogo_hace_pocas_consultas(c, db):
+    """Cada consulta es un viaje de red a la base: no deben crecer con los diagnósticos."""
+    from sqlalchemy import event
+    from app.database import engine
+    n = []
+    contar = lambda *a: n.append(1)
+    event.listen(engine, "before_cursor_execute", contar)
+    try:
+        assert c.get(f"{API}/diagnosticos/catalogo").status_code == 200
+    finally:
+        event.remove(engine, "before_cursor_execute", contar)
+    assert len(n) <= 9

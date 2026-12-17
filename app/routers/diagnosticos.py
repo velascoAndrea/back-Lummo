@@ -19,7 +19,7 @@ from ..core.security import (
     generate_report_token, get_sesion_token,
 )
 from ..core.email import send_results_email
-from ..core.seleccion import preguntas_de_sesion, total_efectivo
+from ..core.seleccion import preguntas_de_sesion, total_efectivo, totales_efectivos
 from ..core import secciones as sec
 from ..core.puntaje import nivel as nivel_de, porcentaje, calcular_global
 from ..core.resumen import resumen_por_reglas
@@ -59,18 +59,15 @@ def _resultado_de_sesion(db: Session, resultado_id: int, sesion: dict) -> Result
 def get_catalogo(db: Session = Depends(get_db)):
     """Devuelve todos los TipoDiagnostico activos con sus Diagnosticos disponibles."""
     tipos = db.query(TipoDiagnostico).filter(TipoDiagnostico.activo == True).order_by(TipoDiagnostico.id).all()
+    activos = db.query(Diagnostico).filter(Diagnostico.activo == True).order_by(Diagnostico.id).all()
+    totales, por_secciones = totales_efectivos(db, [d.id for d in activos])
     result = []
     for tipo in tipos:
-        diagnosticos = (
-            db.query(Diagnostico)
-            .filter(Diagnostico.tipo_diagnostico_id == tipo.id, Diagnostico.activo == True)
-            .order_by(Diagnostico.id)
-            .all()
-        )
+        diagnosticos = [d for d in activos if d.tipo_diagnostico_id == tipo.id]
         diag_list = []
         for d in diagnosticos:
-            secciones = [x for x in sec.resumen_estructura(db, d.id) if x["total"]] if sec.estructura_de(db, d.id) else []
-            total_q = sum(x["total"] for x in secciones) if secciones else total_efectivo(db, d.id)
+            secciones = [x for x in por_secciones.get(d.id, []) if x["total"]]
+            total_q = totales[d.id]
             if not total_q:
                 continue  # sin preguntas en el banco no se puede presentar
             tiempos = [x["tiempo_minutos"] for x in secciones]
