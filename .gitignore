@@ -41,3 +41,6 @@ Thumbs.db
 
 # Docker volumes (local data)
 postgres_data/
+.neon
+node_modules/
+respaldos/lambda.zip

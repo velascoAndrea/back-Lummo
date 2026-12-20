@@ -9,17 +9,21 @@ from ..database import get_db
 from ..models import (
     Pregunta, Respuesta, Diagnostico, DiagPregunta,
     Usuario, Subtema, Componente, TipoDiagnostico,
-    ResultadoDiag, Plan, Terminos, Formula, Configuracion,
+    ResultadoDiag, Plan, Terminos, Formula, Configuracion, DiagTema,
+    EscalaPuntaje, DiagEstructura, DiagSeccion, DiagSeccionTema, ResultadoPuntaje,
 )
 from ..schemas import (
     PreguntaAdminIn, PreguntaAdminUpdate,
     DiagnosticoAdminIn, DiagnosticoAdminUpdate,
     SubtemaAdminIn, SubtemaAdminUpdate,
     TipoDiagnosticoIn,
-    FormulaAdminIn, FormulaAdminUpdate, MostrarFormularioUpdate,
-    ConfiguracionUpdate,
+    FormulaAdminIn, FormulaAdminUpdate, MostrarFormularioUpdate, CantidadTemaUpdate,
+    ConfiguracionUpdate, EstructuraIn, FormatoIn, EscalaIn,
 )
 from ..core.security import get_current_admin
+from ..core.seleccion import totales_efectivos
+from ..core import secciones as sec
+from ..core.paa_default import aplicar_formato, borrar_estructura
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -32,7 +36,7 @@ def list_preguntas(
     nivel: Optional[str] = None,
     activo: Optional[bool] = None,
     busqueda: Optional[str] = None,
-    limit: int = Query(25, le=200),
+    limit: int = Query(25, le=2000),
     offset: int = 0,
     _admin=Depends(get_current_admin),
     db: Session = Depends(get_db),
@@ -49,7 +53,7 @@ def list_preguntas(
         from sqlalchemy import or_
         q = q.filter(or_(Pregunta.enunciado.ilike(term), Pregunta.codigo.ilike(term)))
     total = q.count()
-    preguntas = q.offset(offset).limit(limit).all()
+    preguntas = q.order_by(Pregunta.id).offset(offset).limit(limit).all()
     return {
         "total": total,
         "items": [
@@ -128,6 +132,10 @@ def editar_pregunta(
         if existing:
             raise HTTPException(status_code=409, detail=f"El código '{body.codigo}' ya está en uso")
         p.codigo = body.codigo.strip().upper()
+    if body.subtema_id is not None and body.subtema_id != p.subtema_id:
+        if not db.query(Subtema).filter(Subtema.id == body.subtema_id).first():
+            raise HTTPException(status_code=404, detail="Subtema no encontrado")
+        p.subtema_id = body.subtema_id
     if body.enunciado is not None:
         p.enunciado = body.enunciado
     if body.imagen_url is not None:
@@ -220,7 +228,13 @@ def editar_tipo_diagnostico(
 
 @router.get("/diagnosticos")
 def list_diagnosticos(_admin=Depends(get_current_admin), db: Session = Depends(get_db)):
-    diagnosticos = db.query(Diagnostico).all()
+    diagnosticos = db.query(Diagnostico).order_by(Diagnostico.id).all()
+    ids = [d.id for d in diagnosticos]
+    totales, secciones = totales_efectivos(db, ids)
+    asignadas = dict(db.query(DiagPregunta.diagnostico_id, func.count(DiagPregunta.id))
+                     .group_by(DiagPregunta.diagnostico_id).all())
+    completados = dict(db.query(ResultadoDiag.diagnostico_id, func.count(ResultadoDiag.id))
+                       .filter(ResultadoDiag.estado == "completado").group_by(ResultadoDiag.diagnostico_id).all())
     return [
         {
             "id": d.id,
@@ -230,11 +244,15 @@ def list_diagnosticos(_admin=Depends(get_current_admin), db: Session = Depends(g
             "activo": d.activo,
             "tiempo_limite_minutos": d.tiempo_limite_minutos,
             "instrucciones": d.instrucciones,
-            "total_preguntas": len(d.preguntas),
-            "veces_completado": db.query(ResultadoDiag).filter(
-                ResultadoDiag.diagnostico_id == d.id,
-                ResultadoDiag.estado == "completado",
-            ).count(),
+            "total_preguntas": totales[d.id],
+            "total_asignadas": asignadas.get(d.id, 0),
+            "tipo_diagnostico_id": d.tipo_diagnostico_id,
+            "secciones": [
+                {"nombre": x["nombre"], "total": x["total"], "total_esperado": x["total_esperado"],
+                 "tiempo_minutos": x["tiempo_minutos"]}
+                for x in secciones.get(d.id, [])
+            ],
+            "veces_completado": completados.get(d.id, 0),
         }
         for d in diagnosticos
     ]
@@ -257,6 +275,10 @@ def crear_diagnostico(
     db.flush()
     for i, pid in enumerate(body.pregunta_ids):
         db.add(DiagPregunta(diagnostico_id=d.id, pregunta_id=pid, orden=i))
+    db.flush()
+    if body.formato:
+        # Con preguntas elegidas a mano se respeta esa selección como banco
+        aplicar_formato(db, d, body.formato, completar_banco=not body.pregunta_ids)
     db.commit()
     return {"id": d.id}
 
@@ -308,7 +330,9 @@ def get_preguntas_diagnostico(
             "codigo": dp.pregunta.codigo,
             "enunciado": dp.pregunta.enunciado[:100] + "..." if len(dp.pregunta.enunciado) > 100 else dp.pregunta.enunciado,
             "subtema": dp.pregunta.subtema.nombre if dp.pregunta.subtema else None,
+            "subtema_id": dp.pregunta.subtema_id,
             "nivel": dp.pregunta.nivel,
+            "tipo": "respuesta_escrita" if dp.pregunta.tipo_pregunta_id == sec.ESCRITA else "opcion_multiple",
             "imagen_url": dp.pregunta.imagen_url,
             "orden": dp.orden,
             "mostrar_formulario": bool(dp.mostrar_formulario),
@@ -377,6 +401,242 @@ def toggle_formulario_pregunta(
     dp.mostrar_formulario = body.mostrar_formulario
     db.commit()
     return {"ok": True, "mostrar_formulario": dp.mostrar_formulario}
+
+
+@router.get("/diagnosticos/{diag_id}/temas")
+def get_temas_diagnostico(
+    diag_id: int,
+    _admin=Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    """Cantidad de preguntas a mostrar por tema. Temas sin fila ⇒ todas."""
+    rows = db.query(DiagTema).filter(DiagTema.diagnostico_id == diag_id).all()
+    return [{"subtema_id": r.subtema_id, "cantidad": r.cantidad} for r in rows]
+
+
+@router.put("/diagnosticos/{diag_id}/temas/{subtema_id}")
+def set_cantidad_tema(
+    diag_id: int,
+    subtema_id: int,
+    body: CantidadTemaUpdate,
+    _admin=Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    if not db.query(Diagnostico).filter(Diagnostico.id == diag_id).first():
+        raise HTTPException(status_code=404, detail="Diagnóstico no encontrado")
+    if body.cantidad is not None and body.cantidad < 1:
+        raise HTTPException(status_code=400, detail="La cantidad debe ser al menos 1 (vacío = todas)")
+    row = db.query(DiagTema).filter(
+        DiagTema.diagnostico_id == diag_id,
+        DiagTema.subtema_id == subtema_id,
+    ).first()
+    if body.cantidad is None:
+        if row:
+            db.delete(row)
+    elif row:
+        row.cantidad = body.cantidad
+    else:
+        db.add(DiagTema(diagnostico_id=diag_id, subtema_id=subtema_id, cantidad=body.cantidad))
+    db.commit()
+    return {"ok": True, "subtema_id": subtema_id, "cantidad": body.cantidad}
+
+
+# ── Estructura por secciones ──────────────────────────────────────────────────
+
+def _diag_o_404(db: Session, diag_id: int) -> Diagnostico:
+    d = db.query(Diagnostico).filter(Diagnostico.id == diag_id).first()
+    if not d:
+        raise HTTPException(status_code=404, detail="Diagnóstico no encontrado")
+    return d
+
+
+def _estructura_out(db: Session, diag_id: int) -> dict:
+    e = sec.estructura_de(db, diag_id)
+    bajo, medio = sec.umbrales(db, diag_id)
+    banco = {}
+    for (sid, escrita), ids in sec.banco_por_tema(db, diag_id).items():
+        banco.setdefault(str(sid), {"opcion_multiple": 0, "escritas": 0})["escritas" if escrita else "opcion_multiple"] = len(ids)
+    return {
+        "activa": bool(e), "umbral_bajo": bajo, "umbral_medio": medio,
+        "secciones": sec.resumen_estructura(db, diag_id), "banco": banco,
+    }
+
+
+@router.get("/diagnosticos/{diag_id}/estructura")
+def get_estructura(diag_id: int, _admin=Depends(get_current_admin), db: Session = Depends(get_db)):
+    _diag_o_404(db, diag_id)
+    return _estructura_out(db, diag_id)
+
+
+@router.put("/diagnosticos/{diag_id}/estructura")
+def set_estructura(diag_id: int, body: EstructuraIn, _admin=Depends(get_current_admin), db: Session = Depends(get_db)):
+    """Reemplaza la estructura. Los intentos ya iniciados conservan la suya."""
+    _diag_o_404(db, diag_id)
+    if body.umbral_bajo >= body.umbral_medio:
+        raise HTTPException(status_code=400, detail="El límite de nivel bajo debe ser menor que el de nivel medio")
+    if not body.secciones:
+        raise HTTPException(status_code=400, detail="Agrega al menos una sección")
+    nombres = [s.nombre.strip().lower() for s in body.secciones]
+    if len(set(nombres)) != len(nombres) or "" in nombres:
+        raise HTTPException(status_code=400, detail="Cada sección necesita un nombre distinto")
+    validos = {i for (i,) in db.query(Subtema.id)}
+    escalas = {i for (i,) in db.query(EscalaPuntaje.id)}
+    por_area = {}
+    for s in body.secciones:
+        if not s.area.strip():
+            raise HTTPException(status_code=400, detail=f"Indica el área de puntaje de {s.nombre}")
+        ids = [t.subtema_id for t in s.temas]
+        if not set(ids) <= validos:
+            raise HTTPException(status_code=404, detail="Subtema no encontrado")
+        if len(set(ids)) != len(ids):
+            raise HTTPException(status_code=400, detail=f"Hay un subtema repetido en {s.nombre}")
+        if sum(t.opcion_multiple + t.escritas for t in s.temas) == 0:
+            raise HTTPException(status_code=400, detail=f"{s.nombre} no pide ninguna pregunta")
+        if s.escala_id is not None and s.escala_id not in escalas:
+            raise HTTPException(status_code=404, detail="Tabla de conversión no encontrada")
+        if por_area.setdefault(s.area.strip(), s.escala_id) != s.escala_id:
+            raise HTTPException(status_code=400, detail=f"Las secciones del área {s.area.strip()} deben usar la misma tabla de conversión")
+    todos = [t.subtema_id for s in body.secciones for t in s.temas]
+    if len(set(todos)) != len(todos):
+        # La misma pregunta podría salir en dos secciones del mismo intento
+        raise HTTPException(status_code=400, detail="Un subtema no puede estar en dos secciones")
+
+    borrar_estructura(db, diag_id)
+    db.add(DiagEstructura(diagnostico_id=diag_id, umbral_bajo=body.umbral_bajo, umbral_medio=body.umbral_medio))
+    for orden, s in enumerate(body.secciones, start=1):
+        db.add(DiagSeccion(
+            diagnostico_id=diag_id, orden=orden, nombre=s.nombre.strip(), area=s.area.strip(),
+            escala_id=s.escala_id, tiempo_minutos=s.tiempo_minutos, mostrar_formulario=s.mostrar_formulario,
+            cierre_automatico=s.cierre_automatico and bool(s.tiempo_minutos),
+            instrucciones=(s.instrucciones or "").strip() or None,
+            temas=[DiagSeccionTema(subtema_id=t.subtema_id, opcion_multiple=t.opcion_multiple, escritas=t.escritas)
+                   for t in s.temas if t.opcion_multiple or t.escritas],
+        ))
+    db.commit()
+    return _estructura_out(db, diag_id)
+
+
+@router.delete("/diagnosticos/{diag_id}/estructura")
+def quitar_estructura(diag_id: int, _admin=Depends(get_current_admin), db: Session = Depends(get_db)):
+    """Vuelve al formato simple: todas las preguntas seguidas, sin secciones."""
+    _diag_o_404(db, diag_id)
+    borrar_estructura(db, diag_id)
+    db.commit()
+    return _estructura_out(db, diag_id)
+
+
+@router.post("/diagnosticos/{diag_id}/estructura/formato")
+def usar_formato(diag_id: int, body: FormatoIn, _admin=Depends(get_current_admin), db: Session = Depends(get_db)):
+    d = _diag_o_404(db, diag_id)
+    aplicar_formato(db, d, body.formato, body.completar_banco)
+    db.commit()
+    return _estructura_out(db, diag_id)
+
+
+# ── Tablas de conversión (escalas) ────────────────────────────────────────────
+
+def _escala_out(db: Session, e: EscalaPuntaje) -> dict:
+    usos = (db.query(Diagnostico.nombre).join(DiagSeccion, DiagSeccion.diagnostico_id == Diagnostico.id)
+            .filter(DiagSeccion.escala_id == e.id).distinct().order_by(Diagnostico.nombre).all())
+    return {"id": e.id, "nombre": e.nombre, "minimo": e.minimo, "maximo": e.maximo, "valores": e.valores,
+            "total_aciertos": len(e.valores) - 1, "fuente": e.fuente, "nota": e.nota, "usada_en": [n for (n,) in usos]}
+
+
+def _validar_escala(db: Session, body: EscalaIn, propia=None):
+    if body.minimo >= body.maximo:
+        raise HTTPException(status_code=400, detail="El puntaje mínimo debe ser menor que el máximo")
+    for n, v in enumerate(body.valores):
+        if not body.minimo <= v <= body.maximo:
+            raise HTTPException(status_code=400, detail=f"El puntaje para {n} aciertos está fuera de {body.minimo}–{body.maximo}")
+        if n and v < body.valores[n - 1]:
+            raise HTTPException(status_code=400, detail=f"Con {n} aciertos el puntaje no puede ser menor que con {n - 1}")
+    otra = db.query(EscalaPuntaje).filter(EscalaPuntaje.nombre == body.nombre.strip()).first()
+    if otra and otra.id != propia:
+        raise HTTPException(status_code=409, detail="Ya existe una tabla con ese nombre")
+
+
+@router.get("/escalas")
+def list_escalas(_admin=Depends(get_current_admin), db: Session = Depends(get_db)):
+    return [_escala_out(db, e) for e in db.query(EscalaPuntaje).order_by(EscalaPuntaje.id).all()]
+
+
+@router.post("/escalas", status_code=201)
+def crear_escala(body: EscalaIn, _admin=Depends(get_current_admin), db: Session = Depends(get_db)):
+    _validar_escala(db, body)
+    e = EscalaPuntaje(**{**body.model_dump(), "nombre": body.nombre.strip()})
+    db.add(e)
+    db.commit()
+    return _escala_out(db, e)
+
+
+@router.put("/escalas/{escala_id}")
+def editar_escala(escala_id: int, body: EscalaIn, _admin=Depends(get_current_admin), db: Session = Depends(get_db)):
+    """Los punteos ya calculados no cambian: guardan el resultado de su momento."""
+    e = db.get(EscalaPuntaje, escala_id)
+    if not e:
+        raise HTTPException(status_code=404, detail="Tabla de conversión no encontrada")
+    _validar_escala(db, body, escala_id)
+    for campo, valor in body.model_dump().items():
+        setattr(e, campo, valor.strip() if campo == "nombre" else valor)
+    db.commit()
+    return _escala_out(db, e)
+
+
+@router.delete("/escalas/{escala_id}")
+def eliminar_escala(escala_id: int, _admin=Depends(get_current_admin), db: Session = Depends(get_db)):
+    e = db.get(EscalaPuntaje, escala_id)
+    if not e:
+        raise HTTPException(status_code=404, detail="Tabla de conversión no encontrada")
+    from ..models import ResultadoSeccion
+    if db.query(DiagSeccion.id).filter(DiagSeccion.escala_id == escala_id).first():
+        raise HTTPException(status_code=409, detail="Esta tabla está en uso en un diagnóstico")
+    if (db.query(ResultadoSeccion.id).join(ResultadoDiag, ResultadoDiag.id == ResultadoSeccion.resultado_diag_id)
+            .filter(ResultadoSeccion.escala_id == escala_id, ResultadoDiag.estado == "en_progreso").first()):
+        raise HTTPException(status_code=409, detail="Hay estudiantes con un intento en curso que usa esta tabla")
+    db.delete(e)
+    db.commit()
+    return {"ok": True}
+
+
+# ── Punteos (cuánto sacó cada estudiante y cómo se calculó) ───────────────────
+
+def punteo_out(db: Session, r: ResultadoDiag) -> Optional[dict]:
+    p = db.get(ResultadoPuntaje, r.id)
+    if not p:
+        return None
+    return {
+        "puntaje": p.puntaje, "minimo": p.minimo, "maximo": p.maximo, "porcentaje": p.porcentaje,
+        "nivel": p.nivel, "estimado": p.estimado, "areas": p.calculo["areas"], "global": p.calculo["global"],
+        "secciones": [{**sec.seccion_out(f), "total_esperado": f.total_esperado} for f in sec.filas_intento(db, r.id)],
+        "resumen": p.resumen_ia or p.resumen, "ia_modelo": p.ia_modelo if p.resumen_ia else None,
+    }
+
+
+@router.get("/punteos")
+def list_punteos(
+    diagnostico_id: Optional[int] = None,
+    nivel: Optional[str] = None,
+    busqueda: Optional[str] = None,
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    _admin=Depends(get_current_admin),
+    db: Session = Depends(get_db),
+):
+    q = (db.query(ResultadoDiag).join(ResultadoPuntaje, ResultadoPuntaje.resultado_diag_id == ResultadoDiag.id)
+         .join(Usuario, Usuario.id == ResultadoDiag.usuario_id))
+    if diagnostico_id:
+        q = q.filter(ResultadoDiag.diagnostico_id == diagnostico_id)
+    if nivel:
+        q = q.filter(ResultadoPuntaje.nivel == nivel)
+    if busqueda:
+        q = q.filter(Usuario.nombre.ilike(f"%{busqueda}%") | Usuario.email.ilike(f"%{busqueda}%"))
+    total = q.count()
+    filas = q.order_by(ResultadoDiag.finalizado_en.desc(), ResultadoDiag.id.desc()).offset(offset).limit(limit).all()
+    return {"total": total, "items": [{
+        "id": r.id, "usuario_id": r.usuario_id, "estudiante": r.usuario.nombre, "email": r.usuario.email,
+        "diagnostico": r.diagnostico.nombre, "finalizado_en": r.finalizado_en,
+        "duracion_segundos": r.duracion_segundos, **punteo_out(db, r),
+    } for r in filas]}
 
 
 # ── Formulario (fórmulas por diagnóstico) ─────────────────────────────────────

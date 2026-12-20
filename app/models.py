@@ -1,7 +1,7 @@
 from datetime import datetime
 from sqlalchemy import (
     Column, Integer, String, Text, Boolean, Float,
-    DateTime, Date, ForeignKey
+    DateTime, Date, ForeignKey, UniqueConstraint, JSON
 )
 from sqlalchemy.orm import relationship
 from .database import Base
@@ -108,6 +108,18 @@ class DiagPregunta(Base):
     pregunta = relationship("Pregunta")
 
 
+class DiagTema(Base):
+    """Cuántas preguntas de un tema (subtema) se muestran por intento.
+    Si el tema tiene más preguntas asignadas, se eligen al azar.
+    Sin fila (o cantidad NULL) ⇒ se muestran todas las del tema."""
+    __tablename__ = "diag_tema"
+    __table_args__ = (UniqueConstraint("diagnostico_id", "subtema_id"),)
+    id = Column(Integer, primary_key=True)
+    diagnostico_id = Column(Integer, ForeignKey("diagnostico.id"), nullable=False)
+    subtema_id = Column(Integer, ForeignKey("subtema.id"), nullable=False)
+    cantidad = Column(Integer, nullable=True)
+
+
 class Formula(Base):
     """Fórmula del formulario consultable durante el diagnóstico."""
     __tablename__ = "formula"
@@ -120,6 +132,101 @@ class Formula(Base):
     orden = Column(Integer, default=0)
     activo = Column(Boolean, default=True)
     diagnostico = relationship("Diagnostico", back_populates="formulas")
+
+
+# ── Estructura por secciones y puntaje ────────────────────────────────────────
+# Todo vive en tablas nuevas (sin columnas nuevas en las existentes): así un
+# deploy sin migración no rompe los SELECT de las tablas que ya están en RDS.
+
+class EscalaPuntaje(Base):
+    """Tabla de conversión de aciertos a puntaje (ej. Matemática: 55 → 800)."""
+    __tablename__ = "escala_puntaje"
+    id = Column(Integer, primary_key=True)
+    nombre = Column(String(120), unique=True, nullable=False)
+    minimo = Column(Integer, nullable=False, default=200)     # puntaje con 0 aciertos
+    maximo = Column(Integer, nullable=False, default=800)
+    valores = Column(JSON, nullable=False)                    # [puntaje con 0, con 1, …, con N aciertos]
+    fuente = Column(String(500), nullable=True)
+    nota = Column(Text, nullable=True)
+
+
+class DiagEstructura(Base):
+    """Marca un diagnóstico como dividido en secciones y guarda sus niveles."""
+    __tablename__ = "diag_estructura"
+    diagnostico_id = Column(Integer, ForeignKey("diagnostico.id"), primary_key=True)
+    umbral_bajo = Column(Integer, nullable=False, default=40)    # hasta este % ⇒ bajo
+    umbral_medio = Column(Integer, nullable=False, default=65)   # hasta este % ⇒ medio
+
+
+class DiagSeccion(Base):
+    __tablename__ = "diag_seccion"
+    id = Column(Integer, primary_key=True)
+    diagnostico_id = Column(Integer, ForeignKey("diagnostico.id"), nullable=False, index=True)
+    orden = Column(Integer, nullable=False, default=1)
+    nombre = Column(String(80), nullable=False)
+    area = Column(String(80), nullable=False)                 # secciones con la misma área suman un solo puntaje
+    escala_id = Column(Integer, ForeignKey("escala_puntaje.id"), nullable=True)
+    tiempo_minutos = Column(Integer, nullable=True)
+    mostrar_formulario = Column(Boolean, nullable=False, default=False)
+    cierre_automatico = Column(Boolean, nullable=False, default=False)
+    instrucciones = Column(Text, nullable=True)
+    escala = relationship("EscalaPuntaje")
+    temas = relationship("DiagSeccionTema", order_by="DiagSeccionTema.id", cascade="all, delete-orphan")
+
+
+class DiagSeccionTema(Base):
+    """Cuántas preguntas de un subtema, y de qué tipo, salen al azar en la sección."""
+    __tablename__ = "diag_seccion_tema"
+    id = Column(Integer, primary_key=True)
+    seccion_id = Column(Integer, ForeignKey("diag_seccion.id"), nullable=False, index=True)
+    subtema_id = Column(Integer, ForeignKey("subtema.id"), nullable=False)
+    opcion_multiple = Column(Integer, nullable=False, default=0)
+    escritas = Column(Integer, nullable=False, default=0)     # van al final de la sección
+    subtema = relationship("Subtema")
+
+
+class ResultadoSeccion(Base):
+    """Sección de un intento. Copia la configuración al iniciar: si el admin la
+    cambia después, los intentos en curso y los terminados no se alteran."""
+    __tablename__ = "resultado_seccion"
+    __table_args__ = (UniqueConstraint("resultado_diag_id", "orden"),)
+    id = Column(Integer, primary_key=True)
+    resultado_diag_id = Column(Integer, ForeignKey("resultado_diag.id"), nullable=False, index=True)
+    orden = Column(Integer, nullable=False)
+    nombre = Column(String(80), nullable=False)
+    area = Column(String(80), nullable=False)
+    escala_id = Column(Integer, nullable=True)
+    tiempo_minutos = Column(Integer, nullable=True)
+    mostrar_formulario = Column(Boolean, nullable=False, default=False)
+    cierre_automatico = Column(Boolean, nullable=False, default=False)
+    instrucciones = Column(Text, nullable=True)
+    pregunta_ids = Column(JSON, nullable=False)
+    total_esperado = Column(Integer, nullable=False)          # lo que pide la estructura
+    estado = Column(String(20), nullable=False, default="pendiente")  # pendiente | en_progreso | completada
+    iniciada_en = Column(DateTime, nullable=True)
+    finalizada_en = Column(DateTime, nullable=True)
+    duracion_segundos = Column(Integer, nullable=True)
+    correctas = Column(Integer, nullable=True)
+    respondidas = Column(Integer, nullable=True)
+    porcentaje = Column(Float, nullable=True)
+    nivel = Column(String(10), nullable=True)
+
+
+class ResultadoPuntaje(Base):
+    """Puntaje global del intento y el detalle de cómo se calculó."""
+    __tablename__ = "resultado_puntaje"
+    resultado_diag_id = Column(Integer, ForeignKey("resultado_diag.id"), primary_key=True)
+    puntaje = Column(Integer, nullable=True)                  # None si el diagnóstico no usa escala
+    minimo = Column(Integer, nullable=True)
+    maximo = Column(Integer, nullable=True)
+    porcentaje = Column(Float, nullable=False)
+    nivel = Column(String(10), nullable=False)
+    estimado = Column(Boolean, nullable=False, default=False)
+    calculo = Column(JSON, nullable=False)                    # áreas, fórmula y umbrales usados
+    resumen = Column(JSON, nullable=False)                    # resumen por reglas (siempre existe)
+    resumen_ia = Column(JSON, nullable=True)
+    ia_modelo = Column(String(120), nullable=True)
+    ia_intentos = Column(Integer, nullable=False, default=0)
 
 
 # ── Usuario ───────────────────────────────────────────────────────────────────
